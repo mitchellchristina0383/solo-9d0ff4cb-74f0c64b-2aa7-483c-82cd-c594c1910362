@@ -1,9 +1,12 @@
 """RAID 扩容演练 Flask 应用。
 
 环境变量：
-    DATA_ROOT          四个盘目录 + state 目录的父目录（默认 ./data-demo）
-    PORT               监听端口（默认 5000）
-    MIGRATE_DELAY_MS   每搬一块后的停顿，便于演示/自测“迁移中写入”
+    DATA_ROOT                 四个盘目录 + state 目录的父目录（默认 ./data-demo）
+    PORT                      监听端口（默认 5000）
+    MIGRATE_DELAY_MS          每搬一块后的停顿，便于演示/自测“迁移中写入”
+    DIRECT_READ_THRESHOLD_MS  直读阈值（默认 100ms），超过则并行 XOR 还原
+    SLOW_READ_DISK            启动即模拟慢读的数据盘（1/2/3，默认不启用）
+    SLOW_READ_DELAY_MS        慢读每次读注入的延迟（默认 600ms）
 """
 
 from __future__ import annotations
@@ -34,7 +37,15 @@ def create_app(data_root: str | os.PathLike | None = None) -> Flask:
     root = data_root or os.environ.get("DATA_ROOT") or str(
         Path.cwd() / "data-demo")
     delay_ms = float(os.environ.get("MIGRATE_DELAY_MS", "0"))
-    store = RaidStore(root, migrate_delay=delay_ms / 1000.0)
+    threshold_ms = float(os.environ.get("DIRECT_READ_THRESHOLD_MS", "100"))
+    slow_disk_raw = os.environ.get("SLOW_READ_DISK", "").strip()
+    store = RaidStore(
+        root,
+        migrate_delay=delay_ms / 1000.0,
+        direct_read_threshold_ms=threshold_ms,
+        slow_disk=int(slow_disk_raw) if slow_disk_raw else None,
+        slow_delay_ms=float(os.environ.get("SLOW_READ_DELAY_MS", "600")),
+    )
     app.config["STORE"] = store
     app.config["JSON_AS_ASCII"] = False
 
@@ -120,14 +131,17 @@ def create_app(data_root: str | os.PathLike | None = None) -> Flask:
         locked_new = n >= store.status()["initial_logical_blocks"] \
             and not store.status()["new_blocks_unlocked"]
         text = hex_view = None
+        read_info = None
         if not locked_new:
-            raw = store.read_block(n)
+            res = store.read_block_detailed(n)
+            raw = res["data"]
+            read_info = {k: v for k, v in res.items() if k != "data"}
             hex_view = raw.hex()
             text = raw.rstrip(b"\x00").decode("utf-8", errors="replace")
         parity = store.parity_detail(loc["layout"], loc["stripe"])
         return render_template("block.html", n=n, loc=loc, text=text,
                                hex_view=hex_view, parity=parity,
-                               locked_new=locked_new,
+                               locked_new=locked_new, read=read_info,
                                block_size=BLOCK_SIZE)
 
     @app.post("/web/blocks/write")
@@ -186,6 +200,23 @@ def create_app(data_root: str | os.PathLike | None = None) -> Flask:
         store.immediate_power_cut()
         return "power cut", 500  # 实际上走不到
 
+    @app.post("/web/slow-read")
+    def web_slow_read():
+        disk_raw = request.form.get("disk", "0")
+        delay_raw = request.form.get("delay_ms", "600")
+        try:
+            delay = float(delay_raw)
+        except (TypeError, ValueError):
+            raise RaidError("delay_ms 必须是数字")
+        if disk_raw in ("0", "", "off"):
+            store.set_slow_read(None, delay)
+            msg = "已关闭慢读模拟"
+        else:
+            st = store.set_slow_read(int(disk_raw), delay)
+            msg = (f"慢读模拟已开启：disk{st['disk']} 每次读延迟 "
+                   f"{st['delay_ms']:.0f}ms；去读块详情页看返回来源")
+        return redirect(url_for("index", msg=msg))
+
     # ------------------------------------------------------------------
     # JSON API
     # ------------------------------------------------------------------
@@ -219,13 +250,15 @@ def create_app(data_root: str | os.PathLike | None = None) -> Flask:
     @app.get("/api/blocks/<int:n>")
     def api_read_block(n: int):
         loc = store.locate_block(n)
-        raw = store.read_block(n)
+        res = store.read_block_detailed(n)
+        raw = res["data"]
         return jsonify({
             "ok": True, "block": n, "size": len(raw),
             "hex": raw.hex(),
             "text": raw.rstrip(b"\x00").decode("utf-8", errors="replace"),
             "all_zero": not any(raw),
             "location": loc,
+            "read": {k: v for k, v in res.items() if k != "data"},
         })
 
     @app.post("/api/blocks/<int:n>/write")
@@ -269,6 +302,20 @@ def create_app(data_root: str | os.PathLike | None = None) -> Flask:
     def api_disarm():
         store.disarm_crash()
         return jsonify({"ok": True})
+
+    @app.get("/api/admin/slow-read")
+    def api_slow_read_status():
+        return jsonify({"ok": True, **store.slow_read_status()})
+
+    @app.post("/api/admin/slow-read")
+    def api_slow_read_set():
+        body = request.get_json(silent=True) or {}
+        if "disk" in body:
+            disk = body["disk"]  # 1/2/3 或 null（关闭）
+        else:
+            disk = RaidStore._KEEP  # 未给出 disk → 保持当前设置，只调延迟
+        st = store.set_slow_read(disk, body.get("delay_ms"))
+        return jsonify({"ok": True, **st})
 
     @app.post("/api/admin/halt")
     def api_halt():

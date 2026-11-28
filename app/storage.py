@@ -62,6 +62,11 @@ NEW_ZERO_STRIPES = [4, 5]
 CRASH_POINTS = ("after_block", "new_data_before_parity",
                 "after_parity_before_commit", "after_commit_before_reclaim")
 
+# 普通读优化：直读超过该阈值仍未返回时，并行用同条带其余两块数据 + XOR 校验还原
+DIRECT_READ_THRESHOLD_MS = 100.0
+# 还原路径拿“同一时点条带快照”的最大尝试次数（拿不到就放弃还原、继续等直读）
+RECONSTRUCT_MAX_ATTEMPTS = 8
+
 
 # ---------------------------------------------------------------------------
 # 异常
@@ -89,6 +94,10 @@ class PayloadTooLarge(RaidError):
 
 class MigrationBusy(RaidError):
     http_status = 409
+
+
+class BadBlockSize(Exception):
+    """内部异常：盘上块文件大小不是定长块（还原路径视为不可用）。"""
 
 
 # ---------------------------------------------------------------------------
@@ -189,10 +198,15 @@ def xor_blocks(blocks: List[bytes], block_size: int = BLOCK_SIZE) -> bytes:
 class RaidStore:
     def __init__(self, data_root: os.PathLike | str,
                  block_size: int = BLOCK_SIZE,
-                 migrate_delay: float = 0.0) -> None:
+                 migrate_delay: float = 0.0,
+                 direct_read_threshold_ms: float = DIRECT_READ_THRESHOLD_MS,
+                 slow_disk: Optional[int] = None,
+                 slow_delay_ms: float = 0.0) -> None:
         self.root = Path(data_root).resolve()
         self.block_size = block_size
         self.migrate_delay = max(0.0, float(migrate_delay))
+        # 直读阈值（秒）：超过它直读还没给出可用块值，就并行启动 XOR 还原
+        self.direct_read_threshold = max(0.01, float(direct_read_threshold_ms)) / 1000.0
 
         self.state_dir = self.root / "state"
         self.state_path = self.state_dir / "migration_state.json"
@@ -206,6 +220,18 @@ class RaidStore:
             g["id"]: ReadWriteLock() for g in GROUPS
         }
         self._group_rw["C"] = ReadWriteLock()  # 新块 12..17
+
+        # 条带版本序列号（seqlock）：写开始置奇、写结束置偶。
+        # 还原路径据此判断读到的三块是否来自“同一时点”的条带内容。
+        self._seq_lock = threading.Lock()
+        self._stripe_seq: Dict[Tuple[str, int], int] = {}
+
+        # 慢读模拟：指定一块数据盘，读路径每次读它之前先 sleep（只影响读，不影响写）
+        self._slow_lock = threading.Lock()
+        self._slow_disk: Optional[int] = None
+        self._slow_delay_ms: float = 0.0
+        if slow_disk is not None:
+            self.set_slow_read(slow_disk, slow_delay_ms)
 
         self.crash_arm: Optional[Dict[str, Any]] = None
         self.state: Dict[str, Any] = {}
@@ -471,6 +497,77 @@ class RaidStore:
             self._pause_after = None
             self._pause_event = None
 
+    # ---------------- 慢读模拟（指定一块数据盘） ----------------
+
+    _KEEP = object()  # set_slow_read 的“保持原值”哨兵
+
+    def set_slow_read(self, disk: Any = _KEEP,
+                      delay_ms: Optional[float] = None) -> Dict[str, Any]:
+        """指定一块数据盘（1/2/3）模拟慢读；disk=None 关闭。只影响读路径。"""
+        with self._slow_lock:
+            if disk is not self._KEEP:
+                if disk is None:
+                    self._slow_disk = None
+                else:
+                    d = int(disk)
+                    if d not in (1, 2, 3):
+                        raise RaidError(
+                            "慢读只能指定数据盘 disk1/disk2/disk3（1/2/3），"
+                            "disk4 是校验盘")
+                    self._slow_disk = d
+            if delay_ms is not None:
+                dms = float(delay_ms)
+                if dms < 0:
+                    raise RaidError("delay_ms 不能为负")
+                self._slow_delay_ms = dms
+            return self._slow_read_status_locked()
+
+    def slow_read_status(self) -> Dict[str, Any]:
+        with self._slow_lock:
+            return self._slow_read_status_locked()
+
+    def _slow_read_status_locked(self) -> Dict[str, Any]:
+        enabled = self._slow_disk is not None and self._slow_delay_ms > 0
+        return {
+            "enabled": enabled,
+            "disk": self._slow_disk,
+            "delay_ms": self._slow_delay_ms,
+            "note": ("读路径每次读 disk{} 前延迟 {}ms（写入与内部核对不受影响）"
+                     .format(self._slow_disk, self._slow_delay_ms)
+                     if enabled else "未启用慢读模拟"),
+        }
+
+    def _slow_delay_for(self, path: Path) -> float:
+        """该路径若落在被模拟的慢盘上，返回应注入的延迟秒数，否则 0。"""
+        with self._slow_lock:
+            disk = self._slow_disk
+            delay = self._slow_delay_ms
+        if disk is None or delay <= 0:
+            return 0.0
+        try:
+            rel = path.relative_to(self.root)
+        except ValueError:
+            return 0.0
+        if rel.parts and rel.parts[0] == f"disk{disk}":
+            return delay / 1000.0
+        return 0.0
+
+    # ---------------- 条带版本序列号（seqlock，保证“同一时点”快照） ----------------
+
+    def _seq_version(self, key: Tuple[str, int]) -> int:
+        with self._seq_lock:
+            return self._stripe_seq.get(key, 0)
+
+    def _seq_begin(self, key: Tuple[str, int]) -> None:
+        # 偶 → 奇：本条纹有一次进行中的写
+        with self._seq_lock:
+            self._stripe_seq[key] = self._stripe_seq.get(key, 0) + 1
+
+    def _seq_end(self, key: Tuple[str, int]) -> None:
+        # 奇 → 偶：写完成
+        with self._seq_lock:
+            self._stripe_seq[key] = self._stripe_seq.get(key, 0) + 1
+
     # ---------------- 读 / 写 ----------------
 
     def _validate_block_number(self, n: int) -> None:
@@ -512,7 +609,37 @@ class RaidStore:
             data = data[:block_size]
         return data
 
+    def _read_file_for_read_path(self, path: Path, strict: bool) -> bytes:
+        """普通读路径专用：先按慢读模拟注入延迟，再读盘。
+
+        strict=True 时缺块抛 FileNotFoundError、大小不符抛 BadBlockSize；
+        strict=False 保持引擎原有宽松语义（缺块按全零、长短自动补齐/截断）。
+        """
+        delay = self._slow_delay_for(path)
+        if delay > 0:
+            time.sleep(delay)
+        if not strict:
+            return self._read_block_file(path, self.block_size)
+        with open(path, "rb") as f:
+            data = f.read()
+        if len(data) != self.block_size:
+            raise BadBlockSize(
+                f"{path.name} 大小 {len(data)} != {self.block_size}")
+        return data
+
     def read_block(self, n: int) -> bytes:
+        return self.read_block_detailed(n)["data"]
+
+    def read_block_detailed(self, n: int) -> Dict[str, Any]:
+        """读一个逻辑块，并报告本次块值的返回来源（直读 / XOR 还原）。
+
+        扩容后的新 3+1 条带启用双路竞速：
+          * 直读在阈值（默认 100ms）内给出可用块值 → 直接返回；
+          * 超过阈值 → 并行读同条带其余两块数据 + XOR 校验来还原，
+            两条路径谁先给出可用块值就用谁；
+          * 还原只使用同一时点的条带内容（条带版本序列号保证）；
+            所需盘块缺失 / 大小不符 / 拿不到一致快照时，放弃还原、继续等直读。
+        """
         self._validate_block_number(n)
         with self._state_lock:
             self._check_new_block_unlocked(n)
@@ -520,15 +647,148 @@ class RaidStore:
         rw = self._group_rw[gid]
         rw.read_acquire()
         try:
-            if self.uses_new_layout(gid):
-                t, j = divmod(n, NEW_DATA_WIDTH)
-                path = self.new_data_path(t, j)
-            else:
+            threshold_ms = round(self.direct_read_threshold * 1000, 1)
+            if not self.uses_new_layout(gid):
+                # 旧 2+1 布局（迁移未完成）：保持普通直读
                 s, role = divmod(n, OLD_DATA_WIDTH)
                 path = self.old_data_path(s, role)
-            return self._read_block_file(path, self.block_size)
+                t0 = time.monotonic()
+                data = self._read_file_for_read_path(path, strict=False)
+                ms = (time.monotonic() - t0) * 1000
+                return {
+                    "data": data, "source": "direct",
+                    "layout": "old", "stripe": s, "role": role,
+                    "elapsed_ms": ms, "direct_ms": ms,
+                    "threshold_ms": threshold_ms,
+                    "reconstruct": {"attempted": False, "ok": False,
+                                    "reason": "旧 2+1 布局不启用还原优化"},
+                    "slow_read": self.slow_read_status(),
+                    "note": "旧布局普通直读",
+                }
+
+            t, j = divmod(n, NEW_DATA_WIDTH)
+            path = self.new_data_path(t, j)
+            slot: Dict[str, Any] = {}
+            done = threading.Event()
+
+            def _direct() -> None:
+                start = time.monotonic()
+                try:
+                    slot["data"] = self._read_file_for_read_path(
+                        path, strict=True)
+                    slot["ok"] = True
+                except (FileNotFoundError, BadBlockSize, OSError) as e:
+                    # 直读拿不到可用块值：记下原因，并备好宽松兜底值
+                    slot["strict_error"] = f"{type(e).__name__}: {e}"
+                    slot["data"] = self._read_block_file(
+                        path, self.block_size)
+                    slot["ok"] = False
+                slot["direct_ms"] = (time.monotonic() - start) * 1000
+                done.set()
+
+            t0 = time.monotonic()
+            th = threading.Thread(target=_direct, daemon=True,
+                                  name=f"raid-direct-read-{n}")
+            th.start()
+            if done.wait(self.direct_read_threshold) and slot.get("ok"):
+                return {
+                    "data": slot["data"], "source": "direct",
+                    "layout": "new", "stripe": t, "role": j,
+                    "elapsed_ms": (time.monotonic() - t0) * 1000,
+                    "direct_ms": slot["direct_ms"],
+                    "threshold_ms": threshold_ms,
+                    "reconstruct": {"attempted": False, "ok": False,
+                                    "reason": "直读在阈值内返回"},
+                    "slow_read": self.slow_read_status(),
+                    "note": f"直读 {slot['direct_ms']:.0f}ms ≤ "
+                            f"{threshold_ms:.0f}ms 阈值，直接返回",
+                }
+
+            # 直读超过阈值（或直读失败）→ 并行尝试 XOR 还原
+            recon_t0 = time.monotonic()
+            recon_data, recon_info = self._reconstruct_from_stripe(
+                t, j, done, slot)
+            recon_info["ms"] = (time.monotonic() - recon_t0) * 1000
+            if recon_data is not None:
+                return {
+                    "data": recon_data, "source": "reconstructed",
+                    "layout": "new", "stripe": t, "role": j,
+                    "elapsed_ms": (time.monotonic() - t0) * 1000,
+                    "direct_ms": slot.get("direct_ms"),
+                    "threshold_ms": threshold_ms,
+                    "reconstruct": recon_info,
+                    "slow_read": self.slow_read_status(),
+                    "note": "直读超过阈值未给出可用值，XOR 还原先完成",
+                }
+
+            # 还原不可用 → 继续等直读（直读是最终兜底）
+            th.join()
+            return {
+                "data": slot["data"], "source": "direct",
+                "layout": "new", "stripe": t, "role": j,
+                "elapsed_ms": (time.monotonic() - t0) * 1000,
+                "direct_ms": slot.get("direct_ms"),
+                "threshold_ms": threshold_ms,
+                "reconstruct": recon_info,
+                "slow_read": self.slow_read_status(),
+                "direct_strict_ok": bool(slot.get("ok")),
+                "note": f"还原不可用（{recon_info.get('reason', '')}），"
+                        f"继续等待直读返回",
+            }
         finally:
             rw.read_release()
+
+    def _reconstruct_from_stripe(self, t: int, j: int,
+                                 done: threading.Event,
+                                 slot: Dict[str, Any]
+                                 ) -> Tuple[Optional[bytes], Dict[str, Any]]:
+        """用同条带其余两块数据 + XOR 校验还原块 j。
+
+        只接受“同一时点”的条带内容：读前读条带版本号 v1（须为偶，即无在途写），
+        读完三块后再读 v2，v1 == v2 才认为三块来自同一快照；
+        缺块 / 大小不符 / 快照被并发写改变 → 返回 None，由调用方继续等直读。
+        """
+        key = ("new", t)
+        peers = [k for k in range(NEW_DATA_WIDTH) if k != j]
+        info: Dict[str, Any] = {"attempted": True, "ok": False,
+                                "attempts": 0, "reason": ""}
+        while info["attempts"] < RECONSTRUCT_MAX_ATTEMPTS:
+            if done.is_set() and slot.get("ok"):
+                info["reason"] = "直读已先给出可用值"
+                return None, info
+            info["attempts"] += 1
+            v1 = self._seq_version(key)
+            if v1 % 2 == 1:
+                info["reason"] = "同条带有写入进行中，等待后重试"
+                time.sleep(0.015)
+                continue
+            try:
+                a = self._read_file_for_read_path(
+                    self.new_data_path(t, peers[0]), strict=True)
+                b = self._read_file_for_read_path(
+                    self.new_data_path(t, peers[1]), strict=True)
+                p = self._read_file_for_read_path(
+                    self.new_parity_path(t), strict=True)
+            except FileNotFoundError as e:
+                info["reason"] = f"所需盘块缺失: {e.filename or e}"
+                return None, info
+            except BadBlockSize as e:
+                info["reason"] = f"所需盘块大小不符: {e}"
+                return None, info
+            except OSError as e:
+                info["reason"] = f"所需盘块读取失败: {e}"
+                return None, info
+            v2 = self._seq_version(key)
+            if v1 != v2:
+                info["reason"] = "条带快照被并发写入改变，重试"
+                time.sleep(0.01)
+                continue
+            info["ok"] = True
+            info["reason"] = ""
+            return xor_blocks([a, b, p], self.block_size), info
+        if not info["reason"]:
+            info["reason"] = "多次尝试仍未拿到同一时点快照"
+        return None, info
 
     def write_block(self, n: int, payload: bytes) -> Dict[str, Any]:
         self._validate_block_number(n)
@@ -547,15 +807,20 @@ class RaidStore:
         try:
             if self.uses_new_layout(gid):
                 t, j = divmod(n, NEW_DATA_WIDTH)
-                with self._stripe_lock(("new", t)):
-                    atomic_write(self.new_data_path(t, j), data)
-                    stripes = [
-                        self._read_block_file(self.new_data_path(t, k),
-                                             self.block_size)
-                        for k in range(NEW_DATA_WIDTH)
-                    ]
-                    parity = xor_blocks(stripes, self.block_size)
-                    atomic_write(self.new_parity_path(t), parity)
+                key = ("new", t)
+                with self._stripe_lock(key):
+                    self._seq_begin(key)  # 奇数 = 本条纹有在途写
+                    try:
+                        atomic_write(self.new_data_path(t, j), data)
+                        stripes = [
+                            self._read_block_file(self.new_data_path(t, k),
+                                                 self.block_size)
+                            for k in range(NEW_DATA_WIDTH)
+                        ]
+                        parity = xor_blocks(stripes, self.block_size)
+                        atomic_write(self.new_parity_path(t), parity)
+                    finally:
+                        self._seq_end(key)  # 回到偶数 = 本条纹无在途写
                 return {"layout": "new", "stripe": t, "role": j,
                         "bytes": len(payload)}
 
@@ -807,6 +1072,9 @@ class RaidStore:
             "crash_arm": self.crash_arm,
             "paused": bool(self.paused),
             "pause_after": self._pause_after,
+            "slow_read": self.slow_read_status(),
+            "direct_read_threshold_ms": round(
+                self.direct_read_threshold * 1000, 1),
             "data_root": str(self.root),
         }
 

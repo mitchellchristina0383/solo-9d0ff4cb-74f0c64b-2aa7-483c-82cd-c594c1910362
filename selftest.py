@@ -10,7 +10,12 @@
      - 续迁只搬剩余 2 块，完成切换+回收，6 个新零块开放；
   4) 第二个断电点 after_parity_before_commit 的重启恢复；
   5) 迁移途中外部 SIGKILL -9 强杀后的重启续迁；
-  6) 绕过应用，直接按盘上文件重算 XOR 核对全部新条带。
+  6) 绕过应用，直接按盘上文件重算 XOR 核对全部新条带；
+  7) 扩容完成后的普通读优化：慢读模拟 + 直读/还原双路竞速
+     - 直读 ≤100ms 直接返回；慢盘（600ms）走 XOR 还原且值正确；
+     - 慢读进行中同条带写入不被阻塞，写后发起的读取到新值；
+     - 并发同条带写压力下还原快照始终一致（条带版本序列号）；
+     - 还原所需盘块缺失/大小不符时回退等待直读。
 
 用法：
   python3 selftest.py
@@ -707,6 +712,296 @@ def scenario_crash_after_commit(base: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 场景 5：扩容完成后的普通读优化（慢读模拟 + 直读/还原竞速）
+# ---------------------------------------------------------------------------
+
+def scenario_slow_read(base: Path) -> None:
+    print("\n=== 场景5：慢读模拟 + 直读/XOR还原双路竞速 + 慢读与同条带写入交错 ===")
+    data_root = base / "data5"
+    srv = Server(data_root, delay_ms=0, tag="s5")
+    try:
+        srv.wait_up()
+
+        # --- 从校验一致的阵列开始：完成两组迁移 ---
+        st, rep = srv.request("POST", "/api/migrate/step", {"group": "A"})
+        check("场景5 A 组迁移完成", st == 200 and rep.get("switched"))
+        st, rep = srv.request("POST", "/api/migrate/step", {"group": "B"})
+        check("场景5 B 组迁移完成，扩容结束",
+              st == 200 and rep.get("switched"))
+        st, status = srv.request("GET", "/api/status")
+        check("场景5 扩容完成、新块开放",
+              status["phase"] == "completed"
+              and status["new_blocks_unlocked"] is True)
+
+        # --- 18 个块都写入已确认数据，阵列校验一致 ---
+        expected: Dict[int, str] = {}
+        for b in range(18):
+            text = f"s5-value-{b:02d}-已确认基线"
+            st, resp = srv.request("POST", f"/api/blocks/{b}/write",
+                                   {"data": text})
+            if st != 200:
+                check(f"场景5 预写块{b}", False, f"status={st}")
+            expected[b] = text
+        check("场景5 18 块预写完成", True)
+        st, resp = srv.request("GET", "/api/verify")
+        check("演练起点：全部 6 个新条带 XOR 一致",
+              st == 200 and resp["ok"]
+              and all(c["layout"] == "new" and c["ok"]
+                      for c in resp["stripes"]))
+
+        # --- 未启用慢读：普通直读，来源 direct ---
+        st, resp = srv.request("GET", "/api/blocks/0")
+        rd = resp.get("read") or {}
+        check("无慢读时读块0来源=直读且值正确",
+              st == 200 and resp.get("text") == expected[0]
+              and rd.get("source") == "direct",
+              f"source={rd.get('source')} elapsed={rd.get('elapsed_ms'):.0f}ms"
+              if rd else "no read info")
+        check("读响应带阈值与慢读状态",
+              rd.get("threshold_ms") == 100.0
+              and (rd.get("slow_read") or {}).get("enabled") is False,
+              str(rd.get("threshold_ms")))
+
+        # --- 慢读设置 API：状态查询 + 非法盘拒绝 ---
+        st, resp = srv.request("GET", "/api/admin/slow-read")
+        check("慢读状态 API 默认关闭",
+              st == 200 and resp.get("enabled") is False)
+        st, resp = srv.request("POST", "/api/admin/slow-read",
+                               {"disk": 4, "delay_ms": 600})
+        check("校验盘 disk4 不能被设为慢读(400)", st == 400)
+        st, resp = srv.request("POST", "/api/admin/slow-read",
+                               {"disk": 9, "delay_ms": 600})
+        check("不存在的盘 disk9 被拒绝(400)", st == 400)
+
+        # --- 阈值边界：50ms 延迟 < 100ms 阈值 → 仍走直读 ---
+        st, resp = srv.request("POST", "/api/admin/slow-read",
+                               {"disk": 1, "delay_ms": 50})
+        check("设置 disk1 慢读 50ms",
+              st == 200 and resp.get("enabled") is True
+              and resp.get("disk") == 1)
+        st, resp = srv.request("GET", "/api/blocks/0")  # 块0 在 disk1
+        rd = resp.get("read") or {}
+        check("延迟 50ms 低于阈值：仍直读返回",
+              rd.get("source") == "direct"
+              and (rd.get("reconstruct") or {}).get("attempted") is False,
+              f"source={rd.get('source')}")
+        check("50ms 慢读确实注入了延迟",
+              (rd.get("direct_ms") or 0) >= 40,
+              f"direct_ms={rd.get('direct_ms'):.0f}"
+              if rd.get("direct_ms") is not None else "None")
+
+        # --- 慢读 600ms > 阈值：走 XOR 还原，值正确且比直读快 ---
+        srv.request("POST", "/api/admin/slow-read",
+                    {"disk": 1, "delay_ms": 600})
+        t0 = time.time()
+        st, resp = srv.request("GET", "/api/blocks/0")
+        lat = time.time() - t0
+        rd = resp.get("read") or {}
+        check("慢盘块0改由 XOR 还原返回",
+              rd.get("source") == "reconstructed", f"source={rd.get('source')}")
+        check("还原值与已确认写入一致", resp.get("text") == expected[0],
+              resp.get("text"))
+        check("还原比 600ms 直读更快(<500ms)", lat < 0.5,
+              f"{lat*1000:.0f}ms")
+        check("还原报告同条带快照信息",
+              (rd.get("reconstruct") or {}).get("ok") is True
+              and (rd.get("reconstruct") or {}).get("attempts", 0) >= 1,
+              str(rd.get("reconstruct"))[:120])
+
+        st, resp = srv.request("GET", "/api/blocks/3")  # 块3 也在 disk1
+        rd3 = resp.get("read") or {}
+        check("同盘块3同样还原返回且值正确",
+              rd3.get("source") == "reconstructed"
+              and resp.get("text") == expected[3])
+        st, resp = srv.request("GET", "/api/blocks/12")  # 新块12 在 disk1
+        rd12 = resp.get("read") or {}
+        check("新零块组(C组)块12亦走还原且值正确",
+              rd12.get("source") == "reconstructed"
+              and resp.get("text") == expected[12])
+        t0 = time.time()
+        st, resp = srv.request("GET", "/api/blocks/1")  # 块1 在 disk2，不慢
+        lat = time.time() - t0
+        rd = resp.get("read") or {}
+        check("非慢盘块1不受影响：直读且快(<300ms)",
+              rd.get("source") == "direct" and lat < 0.3,
+              f"source={rd.get('source')} {lat*1000:.0f}ms")
+
+        # --- 慢读进行中，同条带写入无需等慢读结束 ---
+        result: Dict[str, Any] = {}
+
+        def slow_reader():
+            try:
+                result["resp"] = srv.request("GET", "/api/blocks/0",
+                                             timeout=15)
+            except Exception as e:  # noqa: BLE001
+                result["exc"] = e
+
+        rth = threading.Thread(target=slow_reader)
+        rth.start()
+        time.sleep(0.25)  # 读已在途中（直读还在 600ms 慢睡中）
+        t0 = time.time()
+        st, resp = srv.request("POST", "/api/blocks/1/write",
+                               {"data": "no-wait-for-slow-read-同条带写"})
+        wlat = time.time() - t0
+        check("慢读进行中同条带(块1)写入成功且未被慢读阻塞(<500ms)",
+              st == 200 and resp.get("ok") and wlat < 0.5,
+              f"写延迟 {wlat*1000:.0f}ms")
+        expected[1] = "no-wait-for-slow-read-同条带写"
+        rth.join(timeout=15)
+        check("在途慢读正常结束", not rth.is_alive() and "exc" not in result,
+              repr(result.get("exc", "")))
+        st, resp = result.get("resp", (None, {}))
+        rd = (resp or {}).get("read") or {}
+        check("在途慢读返回块0值正确",
+              st == 200 and resp.get("text") == expected[0],
+              f"source={rd.get('source')}")
+
+        # --- 写入确认后发起的读必须取到新值 ---
+        st, resp = srv.request("GET", "/api/blocks/1")
+        check("写后读块1取到新值(直读路径)",
+              resp.get("text") == "no-wait-for-slow-read-同条带写")
+        st, resp = srv.request("POST", "/api/blocks/0/write",
+                               {"data": "fresh-write-on-slow-disk-慢盘新值"})
+        check("写慢盘块0确认", st == 200 and resp.get("ok"))
+        expected[0] = "fresh-write-on-slow-disk-慢盘新值"
+        st, resp = srv.request("GET", "/api/blocks/0")
+        rd = resp.get("read") or {}
+        check("写后读慢盘块0取到新值(还原路径)",
+              rd.get("source") == "reconstructed"
+              and resp.get("text") == expected[0],
+              f"source={rd.get('source')} text={resp.get('text')!r}")
+
+        # --- 并发同条带写压力：还原快照必须始终一致 ---
+        stop_flag = threading.Event()
+        write_count = [0]
+
+        def stripe_writer():
+            i = 0
+            while not stop_flag.is_set():
+                i += 1
+                for b in (1, 2):
+                    st, _ = srv.request("POST", f"/api/blocks/{b}/write",
+                                        {"data": f"stress-{i}-{b}"},
+                                        timeout=10)
+                    if st == 200:
+                        write_count[0] += 1
+                time.sleep(0.02)
+
+        wth = threading.Thread(target=stripe_writer)
+        wth.start()
+        stress_ok = True
+        sources: Dict[str, int] = {"direct": 0, "reconstructed": 0}
+        bad = ""
+        try:
+            for _ in range(12):
+                st, resp = srv.request("GET", "/api/blocks/0", timeout=15)
+                rd = (resp or {}).get("read") or {}
+                src = rd.get("source")
+                sources[src] = sources.get(src, 0) + 1
+                if st != 200 or resp.get("text") != expected[0]:
+                    stress_ok = False
+                    bad = f"text={resp.get('text')!r} src={src}"
+                    break
+        finally:
+            stop_flag.set()
+            wth.join(timeout=10)
+        check("并发同条带写压力下 12 次慢读块0值全部正确（快照一致）",
+              stress_ok, bad)
+        check("压力期间确有还原路径返回",
+              sources.get("reconstructed", 0) > 0, str(sources))
+        check("压力期间同条带写入实际发生多轮",
+              write_count[0] >= 10, f"{write_count[0]} 次")
+
+        # 压力写覆盖了块1/2，写回期望值，供结尾全量核对
+        for b in (1, 2):
+            st, resp = srv.request("POST", f"/api/blocks/{b}/write",
+                                   {"data": expected[b]})
+            check(f"压力后写回块{b}期望值", st == 200 and resp.get("ok"))
+
+        # --- 还原所需盘块缺失 → 放弃还原、继续等直读 ---
+        victim = data_root / "disk3" / "t0_d2.bin"
+        backup = data_root / "disk3" / "t0_d2.bin.bak"
+        victim.rename(backup)
+        try:
+            t0 = time.time()
+            st, resp = srv.request("GET", "/api/blocks/0", timeout=15)
+            lat = time.time() - t0
+            rd = (resp or {}).get("read") or {}
+            check("缺块时回退直读且值正确",
+                  st == 200 and rd.get("source") == "direct"
+                  and resp.get("text") == expected[0],
+                  f"source={rd.get('source')}")
+            check("缺块时确实等了慢直读(>=500ms)", lat >= 0.5,
+                  f"{lat*1000:.0f}ms")
+            check("还原报告缺块原因",
+                  "缺失" in str((rd.get("reconstruct") or {}).get("reason")),
+                  str((rd.get("reconstruct") or {}).get("reason")))
+        finally:
+            backup.rename(victim)
+
+        # --- 还原所需盘块大小不符 → 同样回退直读 ---
+        victim.write_bytes(b"x" * 100)  # 绕过应用写入坏尺寸块
+        try:
+            st, resp = srv.request("GET", "/api/blocks/0", timeout=15)
+            rd = (resp or {}).get("read") or {}
+            check("大小不符时回退直读且值正确",
+                  st == 200 and rd.get("source") == "direct"
+                  and resp.get("text") == expected[0])
+            check("还原报告大小不符原因",
+                  "大小不符" in str((rd.get("reconstruct") or {}).get("reason")),
+                  str((rd.get("reconstruct") or {}).get("reason")))
+        finally:
+            # 通过正常写块2修复 d2 与校验
+            st, resp = srv.request("POST", "/api/blocks/2/write",
+                                   {"data": expected[2]})
+            check("写块2修复坏尺寸盘块", st == 200)
+        st, resp = srv.request("GET", "/api/verify")
+        check("修复后全部条带 XOR 重新一致", resp["ok"])
+
+        # --- 网页冒烟：块详情页与首页都展示读来源/慢读面板 ---
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{srv.port}/blocks/0", timeout=15) as r:
+                html = r.read().decode()
+            check("块详情页展示 XOR 还原来源",
+                  "XOR 还原" in html and "本次读取来源" in html)
+        except Exception as e:  # noqa: BLE001
+            check("块详情页展示读来源", False, repr(e))
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{srv.port}/", timeout=15) as r:
+                html = r.read().decode()
+            check("首页含慢读模拟面板与当前状态",
+                  "慢读" in html and "disk1" in html)
+        except Exception as e:  # noqa: BLE001
+            check("首页慢读面板", False, repr(e))
+
+        # --- 关闭慢读：恢复直读 ---
+        st, resp = srv.request("POST", "/api/admin/slow-read", {"disk": None})
+        check("关闭慢读模拟", st == 200 and resp.get("enabled") is False)
+        t0 = time.time()
+        st, resp = srv.request("GET", "/api/blocks/0")
+        lat = time.time() - t0
+        rd = (resp or {}).get("read") or {}
+        check("关闭后直读恢复且值正确(<300ms)",
+              rd.get("source") == "direct" and lat < 0.3
+              and resp.get("text") == expected[0],
+              f"{lat*1000:.0f}ms")
+
+        # --- 收尾：全部 18 块值正确、校验一致、独立读盘核对 ---
+        ok_all = all(
+            srv.request("GET", f"/api/blocks/{b}")[1].get("text") == expected[b]
+            for b in range(18))
+        check("场景5 结束时 18 个块值全部正确", ok_all)
+        st, resp = srv.request("GET", "/api/verify")
+        check("场景5 最终校验全部正确", resp["ok"])
+        direct_xor_check(data_root)
+        srv.stop()
+    finally:
+        srv.stop()
+
+
+# ---------------------------------------------------------------------------
 # 主入口
 # ---------------------------------------------------------------------------
 
@@ -728,6 +1023,7 @@ def main() -> int:
     scenario_crash_after_parity(base)
     scenario_crash_after_commit(base)
     scenario_sigkill(base)
+    scenario_slow_read(base)
 
     print("\n" + "=" * 64)
     print(f"结果：{PASS_COUNT} 通过，{FAIL_COUNT} 失败")

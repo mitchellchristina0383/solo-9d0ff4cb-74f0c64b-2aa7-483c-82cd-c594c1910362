@@ -184,4 +184,41 @@
   </div>
 </section>
 
+<section class="panel">
+  <h2>⑤ 普通读优化：慢一块数据盘，看 XOR 还原兜底</h2>
+  <p class="hint">
+    扩容完成后（校验一致的 3+1 阵列），读块走双路竞速：直读
+    <b>{{ st.direct_read_threshold_ms }}ms</b> 内给出块值就直接返回；超过阈值则并行读
+    <b>同条带其余两块数据 + XOR 校验</b> 还原，两条路径谁先给出可用块值就用谁。
+    还原只用<b>同一时点</b>的条带内容（条带版本序列号识别并发写）；
+    所需盘块缺失 / 大小不符 / 拿不到一致快照时，放弃还原、继续等直读。
+    同条带写入<b>不需要等慢读结束</b>；写入确认后发起的读必取到新值。
+  </p>
+  <form class="row" method="post" action="{{ url_for('web_slow_read') }}">
+    <label>模拟慢读的数据盘
+      <select name="disk">
+        <option value="0" {{ 'selected' if not st.slow_read.enabled }}>关闭（不慢）</option>
+        <option value="1" {{ 'selected' if st.slow_read.enabled and st.slow_read.disk == 1 }}>disk1（数据 d0）</option>
+        <option value="2" {{ 'selected' if st.slow_read.enabled and st.slow_read.disk == 2 }}>disk2（数据 d1）</option>
+        <option value="3" {{ 'selected' if st.slow_read.enabled and st.slow_read.disk == 3 }}>disk3（数据 d2）</option>
+      </select>
+    </label>
+    <label>每次读注入延迟（ms）
+      <input type="number" name="delay_ms" min="0" max="30000" step="50"
+             value="{{ (st.slow_read.delay_ms if st.slow_read.delay_ms else 600) | int }}">
+    </label>
+    <button type="submit">应用慢读设置</button>
+    {% if st.slow_read.enabled %}
+      <span class="badge bad">🐢 当前：disk{{ st.slow_read.disk }} 每次读延迟 {{ st.slow_read.delay_ms | int }}ms</span>
+    {% else %}
+      <span class="badge ok">当前未启用慢读</span>
+    {% endif %}
+  </form>
+  <p class="hint">
+    建议延迟设 &gt; {{ st.direct_read_threshold_ms | int }}ms（如 600ms）才能看到还原路径。
+    打开任意<b>块详情页</b>可看到本次块值来自「🚀 直读」还是「🧩 XOR 还原」及各自耗时；
+    慢读只注入在读路径，写入、迁移与盘上核对不受影响。
+  </p>
+</section>
+
 {% endblock %}

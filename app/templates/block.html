@@ -13,6 +13,38 @@
     <div>
       <h3>读取内容（去尾部零后按 UTF-8 显示）</h3>
       <pre class="dataview">{{ text if text != '' else '（全零 / 空）' }}</pre>
+
+      {% if read %}
+      <h3>本次读取来源</h3>
+      <p>
+        {% if read.source == 'reconstructed' %}
+          <span class="badge bad">🧩 XOR 还原</span>
+        {% else %}
+          <span class="badge ok">🚀 数据盘直读</span>
+        {% endif %}
+        <span class="mono small">总耗时 {{ '%.0f' | format(read.elapsed_ms) }}ms</span>
+        {% if read.slow_read.enabled %}
+          <span class="badge state-committed">🐢 慢读模拟：disk{{ read.slow_read.disk }} +{{ read.slow_read.delay_ms | int }}ms</span>
+        {% endif %}
+      </p>
+      <table class="tbl">
+        <tr><th>取值路径</th>
+          <td>{% if read.source == 'reconstructed' %}同条带其余两块数据 ⊕ XOR 校验块还原{% else %}数据盘直读{% endif %}</td></tr>
+        <tr><th>直读耗时</th>
+          <td class="mono">{{ ('%.0f' | format(read.direct_ms)) ~ 'ms' if read.direct_ms is not none else '—（超过阈值未等它）' }}</td></tr>
+        <tr><th>直读阈值</th><td class="mono">{{ read.threshold_ms }}ms</td></tr>
+        <tr><th>还原尝试</th>
+          <td class="mono small">
+            {% if read.reconstruct.attempted %}
+              {{ read.reconstruct.attempts }} 次尝试，
+              {% if read.reconstruct.ok %}✅ 拿到同一时点快照，{{ '%.0f' | format(read.reconstruct.ms) }}ms 完成
+              {% else %}❌ 未采用（{{ read.reconstruct.reason }}）{% endif %}
+            {% else %}未触发（{{ read.reconstruct.reason }}）{% endif %}
+          </td></tr>
+        <tr><th>说明</th><td class="small">{{ read.note }}</td></tr>
+      </table>
+      {% endif %}
+
       <h3>完整 hex（{{ block_size }} 字节）</h3>
       <details><summary>展开</summary><pre class="hexview">{{ hex_view }}</pre></details>
 

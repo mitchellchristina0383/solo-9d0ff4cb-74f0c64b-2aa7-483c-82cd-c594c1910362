@@ -10,6 +10,10 @@ services:
       PORT: "5000"
       # 每搬一块后的停顿(毫秒)。想肉眼观察“迁移中写入”可调到 300~800
       MIGRATE_DELAY_MS: "0"
+      # 普通读优化（都有默认值，按需打开）：
+      # DIRECT_READ_THRESHOLD_MS: "100"   # 直读超过该阈值就并行 XOR 还原
+      # SLOW_READ_DISK: "1"               # 启动即模拟慢读的数据盘(1/2/3)
+      # SLOW_READ_DELAY_MS: "600"         # 慢读每次读注入的延迟(毫秒)
     volumes:
       # 四个持久目录：三块数据盘 + 一块 XOR 校验盘
       - ./volumes/disk1:/data/disk1

@@ -65,10 +65,12 @@ def main() -> int:
             ok = r.get("text") == payload
             if ok:
                 last_confirmed = payload
+            src = (r.get("read") or {}).get("source", "?")
+            src_cn = {"direct": "直读", "reconstructed": "XOR还原"}.get(src, src)
             peer = call("GET", f"{args.url}/api/blocks/{args.peer}")
             print(f"[{stamp}] tick={tick} 写读块{args.block} "
                   f"{'✅一致' if ok else '❌不一致'} "
-                  f"({w.get('layout')}/s{w.get('stripe')})；"
+                  f"({w.get('layout')}/s{w.get('stripe')}, 读来源={src_cn})；"
                   f"旁读块{args.peer} ok, zero={peer.get('all_zero')}")
         except (urllib.error.URLError, ConnectionError, OSError) as e:
             print(f"[{stamp}] tick={tick} ⚠️ 连接失败（可能正在断电重启）: "

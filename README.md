@@ -5,6 +5,12 @@
 切换不丢已确认写入，切完回收本组旧块；支持在新条带写齐前“断电”，重启后读回
 已确认写入并从检查点续迁；全部迁完才开放 6 个全零新块；网页可直接核对盘上校验块。
 
+扩容完成后还有**普通读优化**演练：网页可把任意一块数据盘设为“慢读”，
+直读 **100ms** 内拿不到块值就并行用**同条带其余两块数据 + XOR 校验**还原，
+两条路径先到先得；还原只用**同一时点**的条带内容（条带版本序列号识别并发写），
+所需盘块缺失 / 大小不符 / 拿不到一致快照时继续等直读；同条带写入**不等慢读**，
+写入确认后发起的读必取到新值；块详情页展示每次读值的**返回来源**（直读/还原）。
+
 ---
 
 ## 1. 几何模型（为什么是 12 → 18、新增 6 块）
@@ -43,10 +49,11 @@
 .
 ├── app/
 │   ├── storage.py          # 核心引擎：几何/读写/XOR/迁移状态机/崩溃恢复/核对
-│   ├── server.py           # Flask：HTML 页面 + JSON API + 表单路由 + 断电钩子
-│   ├── templates/          # 总览页、块详情页、错误页
+│   │                       #   + 普通读优化（直读阈值竞速、XOR 还原、条带版本号、慢读模拟）
+│   ├── server.py           # Flask：HTML 页面 + JSON API + 表单路由 + 断电钩子 + 慢读设置
+│   ├── templates/          # 总览页、块详情页（含读取来源）、错误页
 │   └── static/style.css
-├── selftest.py             # 交付自测（真实子进程 + HTTP + 杀进程/重启，107 项断言）
+├── selftest.py             # 交付自测（真实子进程 + HTTP + 杀进程/重启，152 项断言）
 ├── vm_load.py              # 可选：模拟虚拟机持续读写，观察在线迁移与断电重启
 ├── requirements.txt
 ├── Dockerfile
@@ -93,6 +100,18 @@ docker compose --profile test run --rm selftest
 
 也可以用红色 **⚡ 立即切断电源（os._exit）** 按钮模拟无钩子的硬退出。
 
+### Compose 下的慢读 / 读优化演练（网页）
+
+1. 先把两组迁完（点两次 **执行下一迁移步**），首页出现“✅ 扩容完成”，
+   “③ 盘上校验块核对”全绿 —— 演练从校验一致的 3+1 阵列开始。
+2. 在“⑤ 普通读优化”面板把 **disk1（数据 d0）** 设为慢读、延迟 `600`ms，点“应用慢读设置”。
+3. 点开块 0（在 disk1）的详情页：本次读取来源显示 **🧩 XOR 还原**，
+   总耗时约 100ms（不等 600ms 的慢直读）；块 1（在 disk2）仍是 **🚀 直读**。
+4. 慢读保持开启，写块 1 再读：写入不被慢读拖住；写后读块 0（还原路径）
+   拿到的也是刚确认的新值。
+5. 延迟改回 `0` 或选“关闭”即恢复直读。也可用环境变量
+   `SLOW_READ_DISK=1 SLOW_READ_DELAY_MS=600` 让容器启动即带慢读。
+
 ---
 
 ## 4. 不用 Docker 的本地运行
@@ -118,14 +137,15 @@ PYTHONPATH=/tmp/pydeps python3 selftest.py
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /` | 总览页：状态、块面板、迁移、断电武装、盘上 XOR 核对、四盘文件清单 |
-| `GET /blocks/<n>` | 块详情：文本/hex、当前物理映射、该条带校验块 hex 与重算值 |
+| `GET /` | 总览页：状态、块面板、迁移、断电武装、盘上 XOR 核对、慢读模拟、四盘文件清单 |
+| `GET /blocks/<n>` | 块详情：文本/hex、**本次读取来源（直读/XOR 还原+耗时）**、物理映射、校验块比对 |
 | `POST /web/blocks/write` | 表单写入（字段 `block`,`data`） |
 | `POST /web/migrate/step` | 表单执行下一迁移步（字段 `group` 可空/A/B） |
+| `POST /web/slow-read` | 表单设置慢读（字段 `disk`=0关闭/1/2/3，`delay_ms`） |
 | `POST /web/crash/arm` / `/web/crash/disarm` / `/web/admin/halt` | 断电演练表单 |
 | `GET /api/health` | 健康检查 |
-| `GET /api/status` | 几何、组状态、逐块复制位、是否开放新块、断电武装 |
-| `GET /api/blocks/<n>` | 读块：`text`/`hex`/`all_zero`/物理位置 |
+| `GET /api/status` | 几何、组状态、逐块复制位、是否开放新块、断电武装、**慢读状态与直读阈值** |
+| `GET /api/blocks/<n>` | 读块：`text`/`hex`/`all_zero`/物理位置/`read`（`source`=direct/reconstructed、两路耗时、还原尝试） |
 | `POST /api/blocks/<n>/write` | 写块：JSON `{"data":"文本"}` 或 `{"hex":"..."}`（自动补零到 4096） |
 | `POST /api/migrate/step` | 迁移一步：JSON `{"group":"A"}`（可空=下一个未完成组） |
 | `POST /api/migrate/pause` | 确定性演示：`{"after":2}`，复制第 2 块后把迁移线程挂在中途 |
@@ -133,6 +153,8 @@ PYTHONPATH=/tmp/pydeps python3 selftest.py
 | `GET /api/verify` | 按当前映射核对全部在线条带（直接读盘重算 XOR，含 SHA-256） |
 | `GET /api/parity?layout=new&stripe=0` | 某条带盘上校验块完整 hex 与期望 hex 比对 |
 | `GET /api/disks` | 四个持久目录的实物文件/大小清单（看旧块消失、t4/t5 零块出现） |
+| `GET /api/admin/slow-read` | 查询慢读模拟状态 |
+| `POST /api/admin/slow-read` | 设置慢读：`{"disk":1,"delay_ms":600}`；`{"disk":null}` 关闭；只可指定数据盘 1/2/3 |
 | `POST /api/admin/arm-crash` | `{"point":"after_block","n":4}`，另有 `new_data_before_parity`、`after_parity_before_commit`、`after_commit_before_reclaim` |
 | `POST /api/admin/disarm` / `POST /api/admin/halt` | 解除武装 / 立即 `os._exit(43)` |
 
@@ -144,6 +166,13 @@ curl -s -X POST localhost:5000/api/blocks/3/write \
 curl -s localhost:5000/api/blocks/3
 curl -s -X POST localhost:5000/api/migrate/step -H 'Content-Type: application/json' -d '{}'
 curl -s localhost:5000/api/verify | python3 -m json.tool
+# 慢读演练：disk1 每次读注入 600ms，读块 0 看 source=reconstructed
+curl -s -X POST localhost:5000/api/admin/slow-read \
+  -H 'Content-Type: application/json' -d '{"disk":1,"delay_ms":600}'
+curl -s localhost:5000/api/blocks/0 | python3 -c \
+  "import json,sys; r=json.load(sys.stdin); print(r['text'], r['read']['source'], round(r['read']['elapsed_ms']), 'ms')"
+curl -s -X POST localhost:5000/api/admin/slow-read \
+  -H 'Content-Type: application/json' -d '{"disk":null}'
 ```
 
 ---
@@ -170,6 +199,20 @@ curl -s localhost:5000/api/verify | python3 -m json.tool
    所以重启后不会反复在同一点“断电”；也提供 disarm。
 9. **网页核对只读盘上实物**：`/api/verify` 不使用任何内存缓存，直接从
    disk1..4 读数据块与校验块，重算 XOR 后逐字节比较，并给 SHA-256/hex。
+10. **普通读双路竞速（扩容后的新 3+1 条带）**：直读在独立线程进行，
+    100ms（`DIRECT_READ_THRESHOLD_MS` 可调）内给出可用块值就直接返回；
+    超时则在请求线程并行启动还原：读同条带其余两块数据 + XOR 校验，
+    `目标块 = 数据a ⊕ 数据b ⊕ 校验`。两条路径谁先给出可用块值就用谁，
+    输家线程不再被等待（daemon，自然结束）。
+11. **还原只用同一时点的条带内容**：每条新条带一个单调版本号（seqlock）——
+    写在条带锁内“开始置奇、结束置偶”；还原读前三块前先读版本号 v1（为奇说明
+    有在途写，稍后重试），读完再读 v2，`v1==v2` 才认定三块来自同一快照，
+    否则重试（最多 8 次）。盘块缺失 / 大小不符 / 始终拿不到一致快照时，
+    放弃还原、继续等直读，直读是最终兜底（保持引擎原有宽松语义）。
+12. **写不被读拖住**：读路径只持组共享锁，不碰条带互斥锁；版本号读写都是
+    短临界区。慢读（即使 600ms+）进行中，同条带写入照常完成（自测实测 5ms）。
+    慢读模拟只注入在**读路径**（直读与还原读），写入、迁移、XOR 核对不注入，
+    保证“写不等慢读”的演示干净可观。
 
 ---
 
@@ -187,7 +230,7 @@ curl -s localhost:5000/api/verify | python3 -m json.tool
 PYTHONPATH=/tmp/pydeps python3 selftest.py
 ```
 
-最近版本：**107 项断言全部 PASS，0 FAIL，耗时约 10 秒**（另连续复跑无抖动）。覆盖五个场景：
+最近版本：**152 项断言全部 PASS，0 FAIL，耗时约 20 秒**（连续复跑结果一致、无时序抖动）。覆盖六个场景：
 
 - **场景0 确定性暂停栅栏**：`/api/migrate/pause {"after":2}` 让 A 组迁移真的挂在
   `2/6`；此时 B 组块 9 写入成功且不阻塞，改写已复制的块 0 也在恢复后完整保留；
@@ -218,6 +261,28 @@ PYTHONPATH=/tmp/pydeps python3 selftest.py
   数据与 XOR 全对。
 - 另外用一次性脚本实测了 `new_data_before_parity` 断电点：退出码 42、校验尚未生成，
   重启后 12 块全在，续迁跳过全部 6 块（复制阶段已完成）直接对账切换，校验正确。
+- **场景5 扩容完成后的普通读优化（慢读与还原、慢读与同条带写入交错）**
+  - 两组迁完、18 块写入已确认数据、6 条新条带 XOR 全绿后开始演练；
+  - 无慢读时读块来源 `direct`；慢读状态 API 默认关闭；
+    `disk4`（校验盘）/ `disk9` 设为慢读被 400 拒绝；
+  - disk1 注入 50ms（< 100ms 阈值）→ 仍 `direct`，实测 direct_ms=50；
+    改为 600ms → 块 0/3/12（都在 disk1）改走 `reconstructed`，
+    实测总耗时 **101–103ms**（不等 600ms 慢直读），值与已确认写入一致；
+    块 1（disk2）不受影响，直读 2ms；
+  - **慢读进行中同条带写入**：块 0 慢读在途时写块 1，写延迟 **5ms**（未被
+    600ms 慢读阻塞），在途慢读返回值正确；
+  - **写入确认后发起的读必取新值**：写块 1 后读块 1（直读路径）、
+    写慢盘块 0 后读块 0（还原路径）均取回新值；
+  - **快照一致性压力**：对同条带块 1/2 连续写入（实测 88 次）的同时慢读块 0
+    共 12 次，全部经还原返回且值全部正确（条带版本序列号拦下全部撕裂快照）；
+    另用零间隔极限写压单元验证：还原让位直读，值仍全部正确；
+  - **还原兜底回退**：把 `disk3/t0_d2.bin` 移走（缺块）→ 读块 0 回退 `direct`
+    并实测等了 603ms；把该文件截成 100 字节（大小不符）→ 同样回退直读；
+    两种情况的 `read.reconstruct.reason` 分别报告“所需盘块缺失/大小不符”，
+    修复后 `/api/verify` 重新全绿；
+  - 块详情页 HTML 展示“本次读取来源 / 🧩 XOR 还原 / 慢读模拟徽标”，
+    首页含慢读面板与当前状态；关闭慢读后直读恢复（2ms）；
+  - 收尾 18 块值全部正确、校验全绿、绕过应用独立读盘重算 XOR 一致。
 
 结尾输出：
 
@@ -231,15 +296,19 @@ PYTHONPATH=/tmp/pydeps python3 selftest.py
 
 - `GET /api/health` → `{"ok":true,...}`；
 - `GET /` 200，包含“按块号读写 / 条带扩容迁移 / 盘上校验块核对 /
-  持久目录实物清单 / 模拟断电”全部区块；
+  持久目录实物清单 / 模拟断电 / 普通读优化”全部区块；
 - `GET /blocks/4` 200，显示物理映射与“XOR 一致”；
 - `GET /api/parity?layout=old&stripe=2` → `match=true`，完整 hex 8192 字符；
 - 表单武装/解除断电点返回 302，`/api/status` 中武装状态正确；
 - 两次表单迁移后 `phase=completed, new_blocks_unlocked=true`，
   首页出现“✅ 扩容完成 / 🔓 已开放读写 / 所有在线条带校验正确”，
   块 13 读回 `all_zero=true, layout=new, stripe=4`；
+- **慢读手工冒烟**：`POST /api/admin/slow-read {"disk":2,"delay_ms":600}` 后
+  读块 4（disk2）→ `source=reconstructed`、101ms、值正确；
+  块详情页 HTML 显示“🧩 XOR 还原 / 🐢 慢读模拟：disk2 +600ms”；
+  表单 `/web/slow-read` 开启/关闭均 302 生效；disk3 300ms 时读块 2 同样走还原；
 - `python app/server.py`（非 `-m` 方式）同样可启动；
-- `vm_load.py` 实测连续 5 轮写读一致并正确显示 `old/s3` 映射。
+- `vm_load.py` 实测连续 5 轮写读一致并正确显示 `old/s3` 映射与读来源。
 
 ---
 
@@ -267,3 +336,16 @@ PYTHONPATH=/tmp/pydeps python3 selftest.py
    样式/交互建议交付前在浏览器里再点一遍。
 7. **监控指标较基础**：目前只有 JSON 状态与网页清单，未接 Prometheus/告警；
    迁移耗时、字节数、校验不一致事件等可进一步埋点。
+8. **读优化的已知边界**：
+   - 直读/还原竞速只覆盖扩容后的新 3+1 条带；旧 2+1 布局（迁移途中）
+     保持普通直读，不做 1 数据 + 校验的还原；
+   - 条带版本号是进程内内存计数，不持久化（重启归零不影响正确性，
+     因为它只用于识别“本进程内的并发写”）；多进程部署（多 worker）时
+     各进程版本号互不可见，还原快照会失去并发写保护 —— 与第 2 条相同，
+     本工具限定单进程；
+   - 直读兜底没有总超时：若磁盘真正卡死（不是模拟慢读），读请求会一直等，
+     与引擎原有读行为一致；生产应加读超时与坏盘隔离；
+   - 慢读模拟注入在应用读路径（直读+还原读），不是块设备级延迟注入；
+     写入路径与 XOR 核对不被注入，磁盘级慢盘对写的影响不在本演练范围；
+   - 还原只读 2 数据 + 校验，不额外校验还原结果（RAID5 单校验无法自检
+     目标块）；快照一致性完全依赖条带版本号。
